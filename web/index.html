@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DWS 观测台</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+</head><body>
+<aside><div class="brand"><svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"><path d="M3 12 20 3l17 9-17 9z" fill="currentColor"/><path d="m3 20 17 9 17-9M3 28l17 9 17-9"/></svg>DWS 观测台</div>
+<nav id="nav"></nav><footer>GaussDB(DWS) 8.1.3<br>只读采集　·　v1.2</footer></aside>
+<main>
+<header><div><h1 id="title">运行概览</h1><div id="time"></div></div>
+<div class="actions"><span id="mode"></span><button id="pause">暂停刷新</button><button id="refresh">立即刷新</button></div></header>
+<div id="offline" role="alert"></div><div id="warning"></div>
+<form hidden id="filters"><input id="q" maxlength="128" placeholder="搜索 SQL、用户、PID、Query ID 或节点"><select id="range"><option value="1">近 1 小时</option><option value="6">近 6 小时</option><option value="24">近 24 小时</option><option value="72">近 3 天</option><option value="168">近 7 天</option></select><button>查询</button></form>
+<section id="content">正在读取最近一次采样…</section>
+</main>
+<dialog id="detail"><button id="close">关闭</button><h2>采样详情</h2><pre id="text"></pre></dialog>
+</body></html>

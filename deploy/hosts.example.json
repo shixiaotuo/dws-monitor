@@ -1,0 +1,12 @@
+{
+  "dws01": {
+    "instances": {
+      "cn_5001": "/data1/cn/postmaster.pid",
+      "dn_6001": "/data1/dn/postmaster.pid",
+      "dn_6003": "/data2/dn/postmaster.pid",
+      "dn_6005": "/data3/dn/postmaster.pid",
+      "dn_6007": "/data4/dn/postmaster.pid"
+    },
+    "disk_paths": ["/data1", "/data2", "/data3", "/data4"]
+  }
+}
