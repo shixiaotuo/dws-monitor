@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+var/
+.testdata/
+web.password
+config.json
+hosts.json
+*.sqlite3*
+*.env
