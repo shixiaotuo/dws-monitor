@@ -1,6 +1,51 @@
-# DWS 观测台 1.2 · SSH 无代理版
+# DWS 观测台 1.2.1 · SSH 无代理版
 
 > 本项目使用 **GPT 6.3** 开发。欢迎通过微信 `sxt26297884` 交流。
+
+## 1.2.1 修复 SSH 主机密钥无法保存的问题
+
+如果管理机的 `ssh -G 主机名` 显示 `userknownhostsfile /dev/null`，普通 SSH 可能允许连接，但不会留下可供下次严格校验的主机记录。可指定监控专用文件，原 SSH 配置保持不变。以下过程使用现场已配置免密的系统账号。只在采集端部署，无需在数据库主机上安装新程序。
+
+### 从 1.2 试运行
+
+先将新包放到旧目录的上一级，在该位置用同一采集账号操作。示例假设原配置与主机清单在旧程序目录。使用外置路径时可复制配置后保留已核对的绝对清单路径。不要将数据库凭据、清单、指纹文件或真实采集结果提交到公共仓库。
+
+```bash
+umask 077
+tar -xzf dws-monitor-1.2.1.tar.gz
+cd dws-monitor-1.2.1
+sha256sum -c SHA256SUMS
+cp -n ../dws-monitor-1.2/config.json ./config.json
+cp -n ../dws-monitor-1.2/hosts.json ./hosts.json
+vi config.json
+```
+
+在现有 JSON 对象中增加以下字段，注意与相邻字段用逗号分隔。
+
+```json
+"ssh_known_hosts_file": "~/.ssh/dws_known_hosts"
+```
+
+留空时沿用 1.2 的 SSH 用户主机密钥路径。指定后，路径支持 ~/ 或绝对路径，必须是普通文件，不能含空格、通配符或指向 /dev/null。不要指定口令、私钥或其他业务文件。生产可由运维人员事先分发经过核验的 known_hosts 格式文件，这种方式直接运行 check-hosts，无需 init-ssh。
+
+若清单含 localhost 且另有 local_host，先通过实例名、PID、主机名和部署清单确认 localhost 代表采集机本身。仅在确认后将 `"merge_localhost": true` 合入配置，同时确保 local_host 等于清单内本机的真实 IP 或别名。只合并字面键 localhost，合并主机的实例和磁盘目录，校验 PID 文件冲突。加载时不改写旧清单，discover 的新输出使用合并结果。expected_hosts 按合并后的条目数核对。若 localhost 指向另一台节点，应改为那台机器的实际地址，不要启用合并。
+
+### 首次登记与复核
+
+```bash
+# 仅首次手工执行。需终端，按清单顺序跳过 local_host 并逐台运行 hostname。
+python3 monitor.py init-ssh --config config.json
+# 严格校验，检查所有实例和磁盘
+python3 monitor.py check-hosts --config config.json
+# 确认预检通过后测试实库
+python3 monitor.py check --config config.json
+```
+
+首次出现 SHA256 指纹时，用已认证的控制台或运维台账核对**对应算法**的主机公钥指纹。以 ECDSA 为例，在目标机可信控制台运行 `ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub`。匹配后才输入 yes。若不同或提示密钥已更换，立即停止并核实变更，禁止盲目替换。该命令不自动确认、不自动删除旧记录。任何一台失败即停止，已确认的条目保留，处理后可重跑。已有有效的系统级信任记录时，SSH 可能无需询问。
+
+init-ssh 只运行 hostname，不查数据库。预检和常驻采集保持严格非交互模式。专用文件模式不复用已有 SSH 控制连接。服务与预检须使用同一账号、配置文件及密钥路径。试运行成功后再停旧服务、备份原数据并切换启动路径，使用原 --data 参数可延续历史。回退时停止新版、恢复旧启动路径和旧配置，保留专用文件也不会改变默认 SSH 配置。不要并行写入同一数据目录。
+
+## 使用说明
 
 面向 GaussDB(DWS) 8.1.3 的 Linux 只读采集工具。主程序用 Python 3.8+ 标准库，建议选用内网仍在维护的 Python 版本。无需 pip、Node、外网、CDN、外部数据库或常驻 Web 框架。实库需现场配套的 gsql 和动态库。主机采集使用已有免密 SSH 和远端 Python 3。所有项目文件只放在一台监控机上。包内不带 Python、数据库客户端、密钥或真实数据。
 
@@ -14,8 +59,8 @@
 
 ```bash
 umask 077
-tar -xzf dws-monitor-1.2.tar.gz
-cd dws-monitor-1.2
+tar -xzf dws-monitor-1.2.1.tar.gz
+cd dws-monitor-1.2.1
 sha256sum -c SHA256SUMS
 cp -n config.example.json config.json
 # 填写 host、port、database、user、gsql 及认证配置
@@ -42,8 +87,8 @@ python3 monitor.py serve --config config.json
 将压缩包传至 Linux 可写目录。解包后检查文件，再执行模拟演示。以下命令按 Bash 编写。
 
 ```bash
-tar -xzf dws-monitor-1.2.tar.gz
-cd dws-monitor-1.2
+tar -xzf dws-monitor-1.2.1.tar.gz
+cd dws-monitor-1.2.1
 sha256sum -c SHA256SUMS
 python3 -c 'import sys, sqlite3, zlib; assert sys.version_info >= (3,8); print(sys.version, sqlite3.sqlite_version)'
 python3 -m unittest discover -s tests -v
@@ -66,8 +111,8 @@ ssh -N -L 127.0.0.1:18787:127.0.0.1:8787 ops@monitor-host
 
 ```bash
 install -d -m 0755 /opt
-tar -xzf dws-monitor-1.2.tar.gz -C /opt
-cd /opt/dws-monitor-1.2
+tar -xzf dws-monitor-1.2.1.tar.gz -C /opt
+cd /opt/dws-monitor-1.2.1
 sha256sum -c SHA256SUMS
 install -d -o root -g dwsmon -m 0750 /etc/dws-monitor
 install -d -o dwsmon -g dwsmon -m 0700 /var/lib/dws-monitor
@@ -96,7 +141,7 @@ unset DWS_PASS
 以 dwsmon 用户使用与服务一致的动态库和认证环境执行。预检首先用 `current_setting('transaction_read_only')` 核验只读状态和分隔符，然后按配置访问视图及 SSH 主机。先按第 4 节生成清单并执行 check-hosts。若开启倾斜扫描，预检也会触发。预检会初始化本地数据目录及空 SQLite 表，正常情况下不写样本。
 
 ```bash
-cd /opt/dws-monitor-1.2
+cd /opt/dws-monitor-1.2.1
 CFG=/etc/dws-monitor/config.json
 DATA=/var/lib/dws-monitor
 python3 monitor.py check --config "$CFG" --data "$DATA"
@@ -135,6 +180,8 @@ journalctl -u dws-monitor -n 60 --no-pager
 | hosts_file | hosts.json | 相对主配置所在目录解析。默认清单缺失会提示生成并退出。显式留空且无 --hosts 时关闭主机清单采集 |
 | local_host | 空 | 选填一个清单键，本机直接执行采集，其他主机用 SSH。留空时全走 SSH |
 | expected_hosts | 0 | 0 关闭数量校验。设为实际主机数后，发现和加载时检查数量，不符则退出。只检查清单条目数，仍须核对物理主机 |
+| ssh_known_hosts_file | 空 | 监控专用 SSH 主机密钥文件，空值沿用用户配置 |
+| merge_localhost | false | 仅在确认 localhost 与 local_host 同机后开启 |
 | ssh_workers | 6 | 并行主机数，范围 1～24 |
 | ssh_timeout | 10 秒 | 单台每轮总超时，范围 3～120 秒，SSH 建连超时 4 秒 |
 | sql_text | masked | 默认屏蔽常见字符串、数字和注释，复杂语句可能整体隐藏。hidden 隐藏 SQL 正文，raw 保留库返回的前 2048 字符 |
@@ -160,7 +207,7 @@ journalctl -u dws-monitor -n 60 --no-pager
 先按第 2 节填写数据库参数。以下命令在监控机以采集用户执行。示例将清单写到该用户可写的数据目录，不需要给服务用户 /etc 下的写权限。
 
 ```bash
-cd /opt/dws-monitor-1.2
+cd /opt/dws-monitor-1.2.1
 CFG=/etc/dws-monitor/config.json
 DATA=/var/lib/dws-monitor
 LIST="$DATA/hosts.json"

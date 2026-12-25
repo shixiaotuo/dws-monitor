@@ -19,6 +19,8 @@
   "disk_paths": [],
   "hosts_file": "hosts.json",
   "local_host": "",
+  "merge_localhost": false,
+  "ssh_known_hosts_file": "",
   "expected_hosts": 0,
   "ssh_workers": 6,
   "ssh_timeout": 10,

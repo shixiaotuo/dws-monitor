@@ -353,7 +353,7 @@ class Collector:
             if configured and unmapped:
                 s['errors']['inventory'] = '清单未覆盖 %d 个活跃节点，请核对主备映射。%s' % (
                     len(unmapped), ', '.join(unmapped[:10]))
-            jobs = agentless.collect(hosts, mapped, self.c['ssh_workers'], self.c['ssh_timeout'], remote, self.c['local_host'])
+            jobs = agentless.collect(hosts, mapped, self.c['ssh_workers'], self.c['ssh_timeout'], remote, self.c['local_host'], self.c.get('ssh_known_hosts_file',''))
             for alias, data, error in jobs:
                 s['hosts'].append(agentless.status(alias, data, error, self.c['local_host']))
                 if error:

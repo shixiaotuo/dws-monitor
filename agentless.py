@@ -1,6 +1,9 @@
 """Controller-side host inventory and one-shot OpenSSH transport."""
 import json
 import math
+import os
+import stat
+from functools import partial
 import re
 import subprocess
 import sys
@@ -112,12 +115,78 @@ def _validate_response(data, spec, request):
         wanted.remove((node,tid))
 
 
-def remote(alias, spec, request, timeout):
+def known_path(value):
+    """OpenSSH interprets the -o value as config syntax. Allow one literal path only."""
+    if not isinstance(value, str):
+        raise ValueError('ssh_known_hosts_file 必须是字符串')
+    if not value:
+        return ''
+    path = os.path.expanduser(value) if value.startswith('~/') else value
+    if (not os.path.isabs(path) or not re.fullmatch(r'[\w./-]+',path)
+            or path.startswith('//') or '..' in PurePosixPath(path).parts
+            or path == '/dev/null' or path.endswith('/')):
+        raise ValueError('ssh_known_hosts_file 须为普通文件绝对路径或 ~/ 路径，不能含空格或特殊字符')
+    return path
+
+
+def check_keyfile(path, create=False):
+    if not path:
+        raise ValueError('请先配置 ssh_known_hosts_file，例如 ~/.ssh/dws_known_hosts')
+    p = Path(path)
+    if create and not p.exists():
+        p.parent.mkdir(mode=0o700, exist_ok=True)
+        with p.open('xb'):
+            pass
+    if p.is_symlink() or not p.is_file():
+        raise ValueError('指定的主机密钥文件缺失或不是普通文件，请检查路径或先执行 init-ssh')
+    info = p.stat()
+    if os.name == 'posix' and (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                              or info.st_uid not in (0,os.geteuid())):
+        raise ValueError('主机密钥文件须由当前用户或 root 持有，且组和其他用户不可写')
+    if not os.access(p,os.R_OK | (os.W_OK if create else 0)):
+        raise ValueError('无法访问主机密钥文件，请检查运行用户及文件权限')
+
+
+def ssh_command(alias, known_hosts='', enroll=False):
     if not ALIAS.fullmatch(alias):
         raise RemoteError('SSH 地址无效')
-    cmd = ['ssh','-T','-oBatchMode=yes','-oStrictHostKeyChecking=yes',
-           '-oClearAllForwardings=yes','-oForwardAgent=no','-oForwardX11=no',
-           '-oConnectTimeout=4','-oConnectionAttempts=1',alias,COMMAND]
+    cmd = ['ssh','-T','-oClearAllForwardings=yes','-oForwardAgent=no','-oForwardX11=no',
+           '-oConnectTimeout=4','-oConnectionAttempts=1']
+    if known_hosts:
+        cmd += ['-oUserKnownHostsFile='+known_path(known_hosts),'-oUpdateHostKeys=no',
+                '-oControlPath=none','-oVerifyHostKeyDNS=no']
+    if enroll:
+        if not known_hosts:
+            raise ValueError('登记主机密钥须指定专用文件')
+        # 仅人工初始化使用 ask，保留终端提示。禁止输入远端账号密码。
+        return cmd + ['-oBatchMode=no','-oStrictHostKeyChecking=ask',
+                      '-oPreferredAuthentications=publickey','-oPasswordAuthentication=no',
+                      '-oKbdInteractiveAuthentication=no',alias,'hostname']
+    return cmd + ['-oBatchMode=yes','-oStrictHostKeyChecking=yes',alias,COMMAND]
+
+
+def enroll_hosts(hosts, local_host, path):
+    # 不在后台服务中自动登记，不修改现有密钥，不向远端下发采集代码。
+    if not sys.stdin.isatty():
+        raise ValueError('init-ssh 需要交互终端，请逐台核对指纹')
+    targets = [alias for alias in hosts if alias != local_host]
+    if not targets:
+        print('清单仅含本机，无需 SSH 登记')
+        return 0
+    check_keyfile(path,create=True)
+    print('专用文件',path,'。请通过可信渠道核对每台主机的指纹，一致后再输入 yes。',flush=True)
+    for alias in targets:
+        print('正在核对',alias,flush=True)
+        result = subprocess.run(ssh_command(alias,path,enroll=True))
+        if result.returncode:
+            print('已停止，请检查该主机指纹或认证。已登记的记录保留。',file=sys.stderr)
+            return 1
+    print('已完成 %d 台远端连接，请运行 check-hosts 严格复核。' % len(targets))
+    return 0
+
+
+def remote(alias, spec, request, timeout, known_hosts=''):
+    cmd = ssh_command(alias, known_hosts)
     try:
         result = subprocess.run(cmd, input=program(spec, request), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=timeout)
@@ -127,7 +196,11 @@ def remote(alias, spec, request, timeout):
         raise RemoteError('监控机无法调用 ssh') from None
     if result.returncode:
         msg = result.stderr.lower()
-        if b'host key verification failed' in msg or b'host identification has changed' in msg:
+        if b'host identification has changed' in msg or b'offending ' in msg:
+            raise RemoteError('主机密钥发生变化，请先核实变更，禁止直接覆盖')
+        if b'host key is known for' in msg or b'requested strict checking' in msg:
+            raise RemoteError('未找到可信主机密钥，请核对 ssh_known_hosts_file 并执行 init-ssh')
+        if b'host key verification failed' in msg:
             raise RemoteError('主机密钥校验失败，请人工核对 known_hosts')
         if b'permission denied' in msg:
             raise RemoteError('SSH 免密认证失败，请核对运行账号')
@@ -161,7 +234,9 @@ def decode_sample(output, spec, request):
         raise RemoteError('返回格式异常，请检查标准输出与 Python 环境') from None
 
 
-def collect(hosts, mapped, workers, timeout, runner=remote, local_host=''):
+def collect(hosts, mapped, workers, timeout, runner=remote, local_host='', known_hosts=''):
+    if known_hosts:
+        runner = partial(runner,known_hosts=known_hosts)
     requests = defaultdict(list)
     for node, tid in mapped:
         requests[node].append(tid)

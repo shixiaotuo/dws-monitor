@@ -7,11 +7,11 @@ Wants=network-online.target
 Type=simple
 User=dwsmon
 Group=dwsmon
-WorkingDirectory=/opt/dws-monitor-1.2
+WorkingDirectory=/opt/dws-monitor-1.2.1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUTF8=1
 EnvironmentFile=-/etc/dws-monitor/client.env
-ExecStart=/usr/bin/python3 /opt/dws-monitor-1.2/monitor.py serve --config /etc/dws-monitor/config.json --data /var/lib/dws-monitor
+ExecStart=/usr/bin/python3 /opt/dws-monitor-1.2.1/monitor.py serve --config /etc/dws-monitor/config.json --data /var/lib/dws-monitor
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=30

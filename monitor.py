@@ -55,11 +55,27 @@ def config(path=None):
         raise ValueError('hosts_file')
     if not isinstance(c['local_host'],str) or (c['local_host'] and not agentless.ALIAS.fullmatch(c['local_host'])):
         raise ValueError('local_host 应为主机清单中的一个名称或空字符串')
+    c['ssh_known_hosts_file']=agentless.known_path(c['ssh_known_hosts_file'])
+    if type(c['merge_localhost']) is not bool or (c['merge_localhost'] and
+            c['local_host'].lower() in ('','localhost','127.0.0.1')):
+        raise ValueError('合并 localhost 前须配置真实 local_host 清单键')
     c['hosts'] = {}
     return c
 
 
 def validate_inventory(c, hosts):
+    # 只在操作者确认清单中 localhost 指向本机后，才合并到指定主机。
+    if c['merge_localhost'] and 'localhost' in hosts and c['local_host'] in hosts:
+        dest = hosts[c['local_host']]
+        src = hosts['localhost']
+        combined = dict(instances={**dest['instances'], **src['instances']},
+                        disk_paths=list(dict.fromkeys(dest['disk_paths']+src['disk_paths'])))
+        merged = dict(hosts)
+        del merged['localhost']
+        merged[c['local_host']] = combined
+        agentless.validate(merged)
+        hosts.clear()
+        hosts.update(merged)
     if c['expected_hosts'] and c['expected_hosts'] != len(hosts):
         raise ValueError('清单有 %d 台，预期 %d 台，请核对节点可见性及主备位置' %
                          (len(hosts), c['expected_hosts']))
@@ -222,7 +238,7 @@ def password(folder):
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['serve','once','report','check','discover','check-hosts'],nargs='?',default='serve')
+    parser.add_argument('action',choices=['serve','once','report','check','discover','check-hosts','init-ssh'],nargs='?',default='serve')
     parser.add_argument('--demo',action='store_true')
     parser.add_argument('--config')
     parser.add_argument('--data',type=Path,default=BASE/'var')
@@ -232,16 +248,16 @@ def main():
     a=parser.parse_args()
     if a.output and a.action!='discover':
         parser.error('--output 仅适用于 discover')
-    if a.demo and (a.hosts or a.action in ('discover','check-hosts')):
+    if a.demo and (a.hosts or a.action in ('discover','check-hosts','init-ssh')):
         parser.error('模拟模式不支持远程主机操作')
     if a.action=='discover' and a.hosts:
         parser.error('discover 请使用 --output')
-    if not a.demo and not a.config and a.action!='check-hosts':
+    if not a.demo and not a.config and a.action not in ('check-hosts','init-ssh'):
         parser.error('实库模式必须指定 --config，模拟请使用 --demo')
     c=config(a.config)
     if a.demo:
         c['interval']=5
-    elif a.action!='check-hosts' and c['database']=='your_database':
+    elif a.action not in ('check-hosts','init-ssh') and c['database']=='your_database':
         raise ValueError('请设置目标 database')
     if a.action=='discover':
         try:
@@ -266,17 +282,23 @@ def main():
             return 2
     if not a.demo and a.action!='report':
         c['hosts']=load_inventory(c, a.config, a.hosts)
-        if not c['hosts'] and a.action!='check-hosts':
+        if not c['hosts'] and a.action not in ('check-hosts','init-ssh'):
             print('hosts_file 为空，未启用集群主机采集。请配置 hosts_file 或 --hosts。',file=sys.stderr)
         elif c['hosts']:
             print('无代理采集 · %d 台主机 · %d 个实例 · 本机直采 %s' %
                   (len(c['hosts']),sum(len(h['instances']) for h in c['hosts'].values()),
                    c['local_host'] or '未指定'),file=sys.stderr,flush=True)
+    if a.action=='init-ssh':
+        if not c['hosts']:
+            parser.error('请在配置中设置 hosts_file 或指定 --hosts')
+        return agentless.enroll_hosts(c['hosts'],c['local_host'],c['ssh_known_hosts_file'])
+    if (c['ssh_known_hosts_file'] and any(h != c['local_host'] for h in c['hosts'])):
+        agentless.check_keyfile(c['ssh_known_hosts_file'])
     if a.action=='check-hosts':
         if not c['hosts']:
             parser.error('请使用 --hosts 指定主机清单，或设置 hosts_file')
         failed=0
-        for alias,data,error in agentless.collect(c['hosts'],{},c['ssh_workers'],c['ssh_timeout'],local_host=c['local_host']):
+        for alias,data,error in agentless.collect(c['hosts'],{},c['ssh_workers'],c['ssh_timeout'],local_host=c['local_host'],known_hosts=c['ssh_known_hosts_file']):
             print(json.dumps(agentless.status(alias,data,error,c['local_host']),ensure_ascii=False))
             failed+=int(bool(error))
         print('共 %d 台，异常 %d 台'%(len(c['hosts']),failed))

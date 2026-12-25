@@ -1,4 +1,10 @@
-# DWS 观测台 1.2 验证记录
+# DWS 观测台 1.2.1 验证记录
+
+2026-12-25，Windows，CPython 3.12。本次运行 45 项自动化测试，包含原 37 项回归和 8 项新测试。新增验证独立文件路径、已有记录保留、登记失败停止、非交互拒绝登记、本机跳过、严格校验、故障分类、预检和常驻采集传参一致、localhost 合并及冲突检查。
+
+使用 Windows OpenSSH 的 ssh -G 和临时 SSH 配置复现 StrictHostKeyChecking no 及 UserKnownHostsFile /dev/null，确认专用参数将路径改为测试文件，登记为 ask，采集为 yes。此检查仅解析 SSH 参数，没有发起真实登录。真实指纹核验、Linux 现场登录、DWS 数据以及服务切换仍须在现场确认。
+
+## 1.2 原验证记录
 
 2026-12-24，Windows，CPython 3.12。使用模拟数据与隔离进程测试。未连接银行内网或实际 DWS 实例。
 

@@ -299,3 +299,96 @@ class Agentless(unittest.TestCase):
         self.assertEqual(tick(50)['io'][0]['read'],2)
         self.assertEqual(local.call_count,5)
         self.assertEqual(remote.call_count,5)
+
+    def test_invalid_known_path(self):
+        for name in ('/dev/null','/a/../null','/tmp/dir name','/a\nHost other',
+                     '/tmp/%h','/tmp/$HOME','/tmp/f#ignored','/tmp/known f','relative',False):
+            self.assertRaises(ValueError,ssh.known_path,name)
+
+    def test_strict_override(self):
+        with patch('agentless.os.path.isabs',return_value=True):
+            cmd=ssh.ssh_command('node','/secure/dws_known_hosts')
+        self.assertIn('-oUserKnownHostsFile=/secure/dws_known_hosts',cmd)
+        self.assertIn('-oControlPath=none',cmd)
+        self.assertIn('-oStrictHostKeyChecking=yes',cmd)
+        self.assertIn('-oBatchMode=yes',cmd)
+        self.assertNotIn('-oStrictHostKeyChecking=ask',cmd)
+        self.assertEqual(cmd[-2:],['node',ssh.COMMAND])
+        self.assertFalse(any('KnownHostsFile' in arg for arg in ssh.ssh_command('node')))
+
+    @patch('agentless.subprocess.run')
+    def test_error_classes(self,run):
+        for stderr,expect in [(b'No ECDSA host key is known for host. Host key verification failed.', '未找到'),
+                     (b'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! Host key verification failed.', '变化'),
+                     (b'Permission denied (publickey).','认证失败')]:
+            run.return_value=subprocess.CompletedProcess([],255,b'',stderr)
+            self.assertRaisesRegex(ssh.RemoteError,expect,ssh.remote,'h',self.spec,{},10)
+        self.assertEqual(run.call_count,3)
+
+    @patch('agentless.subprocess.run')
+    @patch('monitor.fetch')
+    def test_enroll_cli_skips_local_and_stops_on_failure(self,fetch,run):
+        self.cfg.write_text('{"local_host":"dws01","ssh_known_hosts_file":"/secure/dws_known_hosts"}')
+        self.out.write_text(json.dumps(ssh.discover(inventory())))
+        run.side_effect=[subprocess.CompletedProcess([],0),subprocess.CompletedProcess([],255)]
+        with patch('sys.stdin.isatty',return_value=True),patch('agentless.check_keyfile') as ck, \
+             patch('agentless.os.path.isabs',return_value=True):
+            rc,_,_=self.cli('init-ssh','--config',self.cfg)
+        self.assertEqual(rc,1)
+        ck.assert_called_once_with('/secure/dws_known_hosts',create=True)
+        self.assertEqual([v.args[0][-2] for v in run.call_args_list],['dws02','dws03'])
+        cmd=run.call_args.args[0]
+        self.assertIn('-oStrictHostKeyChecking=ask',cmd)
+        self.assertIn('-oPasswordAuthentication=no',cmd)
+        self.assertEqual(cmd[-1],'hostname')
+        fetch.assert_not_called()
+
+    @patch('agentless.subprocess.run')
+    def test_no_unattended_enroll(self,run):
+        with patch('sys.stdin.isatty',return_value=False):
+            self.assertRaisesRegex(ValueError,'交互',ssh.enroll_hosts,{'h':self.spec},'','/tmp/kh')
+        run.assert_not_called()
+
+    def test_keyfile_never_truncated(self):
+        path=self.root/'dedicated'
+        self.assertRaises(ValueError,ssh.check_keyfile,path)
+        ssh.check_keyfile(path,True)
+        path.write_bytes(b'preserve\n')
+        ssh.check_keyfile(path,True)
+        self.assertEqual(path.read_bytes(),b'preserve\n')
+        self.assertRaises(ValueError,ssh.check_keyfile,self.root)
+
+    @patch('agentless.subprocess.run')
+    def test_check_and_collector_use_same_file(self,run):
+        self.cfg.write_text('{"ssh_known_hosts_file":"/secure/known"}')
+        self.out.write_text(json.dumps({'node':self.spec}))
+        run.return_value=subprocess.CompletedProcess([],0,json.dumps(ok('node',self.spec)).encode(),b'')
+        with patch('agentless.check_keyfile'),patch('agentless.os.path.isabs',return_value=True):
+            self.assertEqual(self.cli('check-hosts','--config',self.cfg)[0],0)
+            c=monitor.config(self.cfg)
+            c['hosts']=ssh.read_hosts(self.out)
+            s=dict(active=[],cpu=[],io=[],errors={},disks=[])
+            collector.Collector(c).host_metrics(s,[])
+            self.assertFalse(s['errors'])
+        self.assertEqual(run.call_count,2)
+        for call in run.call_args_list:
+            self.assertIn('-oUserKnownHostsFile=/secure/known',call.args[0])
+            self.assertIn('-oStrictHostKeyChecking=yes',call.args[0])
+            self.assertNotIn(b'/secure/known',call.kwargs['input'])
+
+    def test_localhost_merge_opt_in(self):
+        hosts={'n1':dict(instances={'dn1':'/d/postmaster.pid'},disk_paths=['/d']),
+               'localhost':dict(instances={'cn1':'/cn/postmaster.pid'},disk_paths=['/d','/cn'])}
+        self.out.write_text(json.dumps(hosts))
+        c=monitor.config()
+        c.update(local_host='n1')
+        self.assertEqual(len(monitor.load_inventory(c,self.cfg,self.out)),2)
+        c.update(merge_localhost=True,expected_hosts=1)
+        merged=monitor.load_inventory(c,self.cfg,self.out)
+        self.assertEqual(list(merged),['n1'])
+        self.assertEqual(set(merged['n1']['instances']),{'cn1','dn1'})
+        self.assertEqual(merged['n1']['disk_paths'],['/d','/cn'])
+        self.assertEqual(ssh.read_hosts(self.out),hosts)
+        hosts['localhost']['instances']['cn1']='/d/postmaster.pid'
+        self.out.write_text(json.dumps(hosts))
+        self.assertRaisesRegex(ValueError,'共用',monitor.load_inventory,c,self.cfg,self.out)

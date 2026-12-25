@@ -7,3 +7,9 @@ config.json
 hosts.json
 *.sqlite3*
 *.env
+.work/
+*.pass
+*.log
+*.pem
+*.key
+*known_hosts*
