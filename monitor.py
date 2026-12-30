@@ -1,6 +1,8 @@
 """DWS Observer. Python 3.8+, no pip packages."""
 import argparse
 import agentless
+import topology
+import web_access
 import base64
 import hmac
 import json
@@ -8,10 +10,12 @@ import os
 import re
 import secrets
 import signal
+import socket
+import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as BaseThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -22,7 +26,7 @@ from storage import Store, stamp, summary
 BASE = Path(__file__).resolve().parent
 
 
-def config(path=None):
+def config(path=None, web=None):
     c=json.loads((BASE/'config.example.json').read_text(encoding='utf8'))
     if path:
         changes=json.loads(Path(path).read_text(encoding='utf8'))
@@ -32,10 +36,13 @@ def config(path=None):
         if not isinstance(changes,dict) or set(changes)-set(c):
             raise ValueError('配置含未知字段')
         c.update(changes)
+    if web:
+        c.update(web)
+    web_access.validate(c)
     for key,low,high in [('port',1,65535),('web_port',1,65535),('interval',5,3600),
                          ('timeout',2,120),('limit',1,5000),('keep_days',1,365),
                          ('long_seconds',1,864000),('disk_pct',1,100),('min_table_mb',0,10**9),
-                         ('expected_hosts',0,10000),('ssh_workers',1,24),('ssh_timeout',3,120),('skew_interval',0,2592000)]:
+                         ('dn_refresh_seconds',30,86400),('expected_hosts',0,10000),('ssh_workers',1,24),('ssh_timeout',3,120),('skew_interval',0,2592000)]:
         if type(c[key]) is not int or not low <= c[key] <= high:
             raise ValueError(key)
     if c['skew_interval'] and c['skew_interval'] < 3600:
@@ -154,7 +161,20 @@ class App:
                     agentless=bool(s.get('hosts')) or self.demo)
 
 
+class ThreadingHTTPServer(BaseThreadingHTTPServer):
+    # Windows 的 SO_REUSEADDR 可能让两个进程都绑定成功，显式独占监听地址。
+    allow_reuse_address = os.name != 'nt'
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        super().server_bind()
+
+
 def make_server(app,port,secret):
+    cfg=app.c
+    networks=web_access.validate(cfg)
+    context=web_access.tls_context(cfg)
     expected='Basic '+base64.b64encode(('monitor:'+secret).encode()).decode()
 
     class Handler(BaseHTTPRequestHandler):
@@ -190,6 +210,8 @@ def make_server(app,port,secret):
                 self.reply(503,{'error':'本地历史读取失败或超时，请缩小时间范围并检查磁盘'})
 
         def route(self):
+            if not web_access.allowed(networks,self.client_address[0]):
+                return self.reply(403,{'error':'来源地址未获授权'})
             if not hmac.compare_digest(self.headers.get('Authorization','').encode(), expected.encode()):
                 return self.reply(401,{'error':'需要登录'})
             url=urlsplit(self.path)
@@ -219,7 +241,19 @@ def make_server(app,port,secret):
                 return self.reply(200,(app.store.folder/p[1:]).read_bytes(),'text/html; charset=utf-8')
             self.reply(404,{'error':'未找到'})
 
-    return ThreadingHTTPServer(('127.0.0.1',port), Handler)
+    try:
+        server=ThreadingHTTPServer((cfg['web_host'],port), Handler)
+    except OSError as exc:
+        raise ValueError('无法监听 %s:%d，请检查本机 IP、端口占用和权限 (%s)' %
+                         (cfg['web_host'],port,exc)) from exc
+    if context:
+        try:
+            # 在带超时的请求线程首次读写时握手，避免慢客户端阻塞接收循环。
+            server.socket=context.wrap_socket(server.socket,server_side=True,do_handshake_on_connect=False)
+        except Exception:
+            server.server_close()
+            raise
+    return server
 
 
 def password(folder):
@@ -235,26 +269,97 @@ def password(folder):
     return secret
 
 
+def upgrade(old, dest, web=None):
+    """从旧版导入已核对的本地配置，不登录数据库，不复制口令、私钥和运行数据。"""
+    old = old.resolve()
+    dest = dest.resolve()
+    source = old/'config.json'
+    c = config(source, web)
+    # 保持原始 localhost 清单，加载时按原设置合并。
+    load_inventory(c, source, None)
+    if not c['hosts_file']:
+        raise ValueError('旧配置未指定主机清单，请手动迁移')
+    inv = agentless.read_hosts(old/c['hosts_file'])
+    cfg = json.loads(source.read_text(encoding='utf8'))
+    cfg['hosts_file'] = 'hosts.json'
+    # 只导入声明的配置。旧版手工修改过的监听常量不作为绑定依据。
+    for field,value in c.items():
+        if field.startswith('web_'):
+            cfg[field] = value
+    if c['password_file']:
+        pw = Path(c['password_file']).expanduser()
+        pw = pw if pw.is_absolute() else old/pw
+        if not pw.is_file():
+            raise ValueError('旧口令文件不可用，请检查 password_file')
+        cfg['password_file'] = str(pw)
+    if '/' in c['gsql'] and not Path(c['gsql']).is_absolute():
+        cfg['gsql'] = str(old/c['gsql'])
+    files = [(dest/'hosts.json',inv),(dest/'config.json',cfg)]
+    if any(p.exists() or p.is_symlink() for p,_ in files):
+        raise ValueError('当前目录已有配置或清单，未覆盖。请直接执行 fix 或手动核对')
+    created = []
+    try:
+        for path,body in files:
+            with path.open('x',encoding='utf8') as f:
+                created.append(path)
+                json.dump(body,f,indent=2,ensure_ascii=False)
+                f.write('\n')
+        load_inventory(config(dest/'config.json'),dest/'config.json',None)
+    except Exception:
+        for path in created:
+            path.unlink()
+        raise
+    print('已导入 config.json、hosts.json。保留旧口令文件引用，未复制历史或启动服务。')
+    print('下一步执行 python3 monitor.py fix')
+    return 0
+
+
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['serve','once','report','check','discover','check-hosts','init-ssh'],nargs='?',default='serve')
+    parser.add_argument('action',choices=['serve','once','report','check','discover','check-hosts','init-ssh','fix','upgrade'],nargs='?',default='serve')
     parser.add_argument('--demo',action='store_true')
-    parser.add_argument('--config')
+    parser.add_argument('--config',help='配置路径，默认读取当前目录 config.json')
+    parser.add_argument('--only',nargs='+',help='fix 可选，仅检查所列 DN')
     parser.add_argument('--data',type=Path,default=BASE/'var')
-    parser.add_argument('--port',type=int)
+    parser.add_argument('--port',type=int,help='临时指定 Web 端口')
+    parser.add_argument('--bind',help='指定 Web 监听 IPv4，serve 临时使用，upgrade 写入新配置')
+    parser.add_argument('--allow-http',action='store_true',help='仅限隔离测试环境，允许非本机 HTTP 明文访问')
     parser.add_argument('--hosts',type=Path, help='集中主机清单，覆盖 hosts_file')
-    parser.add_argument('--output',type=Path, help='discover 新清单路径，文件已存在则拒绝覆盖')
+    parser.add_argument('--output',type=Path, help='discover 或 fix 的新清单路径，文件已存在则拒绝覆盖')
+    parser.add_argument('--from-dir',type=Path,help='upgrade 的旧目录，默认同级 1.3.0 目录，不存在时使用 1.2.1')
     a=parser.parse_args()
-    if a.output and a.action!='discover':
-        parser.error('--output 仅适用于 discover')
-    if a.demo and (a.hosts or a.action in ('discover','check-hosts','init-ssh')):
+    web={}
+    if a.bind is not None:
+        web['web_host']=a.bind
+    if a.allow_http:
+        web['web_allow_http']=True
+    if web and a.action not in ('serve','upgrade'):
+        parser.error('--bind 和 --allow-http 仅用于 serve 或 upgrade')
+    if a.port is not None and (a.action!='serve' or not 1<=a.port<=65535):
+        parser.error('--port 仅用于 serve，范围 1～65535')
+    if a.action=='upgrade':
+        if a.demo or a.hosts or a.config or a.output or a.only:
+            parser.error('upgrade 可用 --from-dir、--bind 和 --allow-http')
+        old=Path('../dws-monitor-1.3.0')
+        if old.resolve()==Path.cwd().resolve() or not old.exists():
+            old=Path('../dws-monitor-1.2.1')
+        return upgrade(a.from_dir or old,Path.cwd(),web)
+    if a.from_dir:
+        parser.error('--from-dir 仅适用于 upgrade')
+    if a.only and a.action!='fix':
+        parser.error('--only 仅适用于 fix')
+    if not a.demo and not a.config and (not a.hosts or a.action not in ('check-hosts','init-ssh')) and Path('config.json').is_file():
+        a.config='config.json'
+    if a.output and a.action not in ('discover','fix'):
+        parser.error('--output 仅适用于 discover 或 fix')
+    if a.demo and (a.hosts or a.action in ('discover','check-hosts','init-ssh','fix')):
         parser.error('模拟模式不支持远程主机操作')
     if a.action=='discover' and a.hosts:
         parser.error('discover 请使用 --output')
     if not a.demo and not a.config and a.action not in ('check-hosts','init-ssh'):
         parser.error('实库模式必须指定 --config，模拟请使用 --demo')
-    c=config(a.config)
+    c=config(a.config,web)
     if a.demo:
         c['interval']=5
     elif a.action not in ('check-hosts','init-ssh') and c['database']=='your_database':
@@ -294,7 +399,14 @@ def main():
         return agentless.enroll_hosts(c['hosts'],c['local_host'],c['ssh_known_hosts_file'])
     if (c['ssh_known_hosts_file'] and any(h != c['local_host'] for h in c['hosts'])):
         agentless.check_keyfile(c['ssh_known_hosts_file'])
+    if a.action=='fix':
+        try:
+            return topology.repair(c,fetch,a.output or a.data/'hosts.fixed.json',a.only)
+        except (ValueError,OSError,FetchError,subprocess.TimeoutExpired) as exc:
+            print('未写入新清单',str(exc) if isinstance(exc,ValueError) else problem(exc),file=sys.stderr)
+            return 2
     if a.action=='check-hosts':
+        print('仅检查清单路径与权限，不查数据库。核验 DN 实际归属请用 fix。',file=sys.stderr)
         if not c['hosts']:
             parser.error('请使用 --hosts 指定主机清单，或设置 hosts_file')
         failed=0
@@ -303,6 +415,8 @@ def main():
             failed+=int(bool(error))
         print('共 %d 台，异常 %d 台'%(len(c['hosts']),failed))
         return int(bool(failed))
+    if a.action=='check':
+        web_access.tls_context(c)
     folder=a.data/('demo' if a.demo else 'live')
     app=App(c,folder,a.demo)
     if a.action=='report':
@@ -320,7 +434,7 @@ def main():
                 return 2
         s=app.once() if a.action=='once' else (demo(c) if a.demo else app.collector.sample())
         print(json.dumps(dict(summary=summary(s),sources=s['sources'],errors=s['errors'],
-                              lock_source=s.get('lock_source'),coverage=s.get('coverage'),hosts=s.get('hosts',[])),ensure_ascii=False))
+                              topology=s.get('topology'),lock_source=s.get('lock_source'),coverage=s.get('coverage'),hosts=s.get('hosts',[])),ensure_ascii=False))
         return int(bool(s['errors']))
     if a.demo and not app.store.snapshot():
         now=int(time.time())
@@ -328,8 +442,10 @@ def main():
             app.store.save(demo(c,now-i*5),c['keep_days'])
         app.store.report(c,force=True)
     server=make_server(app,a.port or c['web_port'],password(folder))
-    print('http://127.0.0.1:%d   用户 monitor   密码文件 %s' %
-          (server.server_port,folder/'web.password'),flush=True)
+    if not c['web_cert'] and not c['web_host'].startswith('127.'):
+        print('警告：HTTP 直连未加密，登录口令与监控数据存在泄露风险。仅限隔离测试。',file=sys.stderr)
+    print('%s   用户 monitor   密码文件 %s' %
+          (web_access.url(server,c),folder/'web.password'),flush=True)
     worker=threading.Thread(target=app.loop,daemon=True)
     worker.start()
     def stop(*_):

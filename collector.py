@@ -7,11 +7,15 @@ import subprocess
 import time
 from collections import defaultdict
 import agentless
+import topology
 from agentless import remote
 from pathlib import Path
 
 # Each entry has a stable column order. Keep large IDs as strings for JS.
 VIEWS = {
+    'dn_map': (
+        'node pid datapath port',
+        'SELECT node_name,process,datapath,port FROM pg_catalog.pgxc_node_env ORDER BY node_name'),
     'inventory': (
         'node host datapath',
         'SELECT node_name,host,datapath FROM pg_catalog.pgxc_node_env ORDER BY host,node_name'),
@@ -73,7 +77,7 @@ class FetchError(Exception):
 def fetch(cfg, key):
     cols, stmt = VIEWS[key]
     cap = cfg['limit'] * (10 if key == 'threads' else 1)
-    if key == 'inventory':
+    if key in ('inventory','dn_map'):
         cap = 10000
     timeout = cfg['timeout']
     sql = ("/*dws_observer*/ SET application_name='dws_observer'; "
@@ -219,6 +223,7 @@ def identity(r):
 class Collector:
     def __init__(self, cfg):
         self.c = cfg
+        self.router = topology.Router(cfg)
         self.prev_cpu = {}
         self.retry_after = 0
         self.prev_tasks = {}
@@ -305,7 +310,23 @@ class Collector:
             threads = []
             self.prev_cpu.clear()
             errors['database'] = '本轮其余数据库指标已跳过'
-        self.host_metrics(s, threads)
+        hosts,checks = c.get('hosts',{}),{}
+        if self.router.names:
+            try:
+                if 'active' not in s['sources']:
+                    raise FetchError('暂停 DN 映射核验，等待数据库恢复')
+                hosts,checks,info,_ = self.router.plan(fetch)
+                s['topology'] = info
+                if info['issues'] or info['failed']:
+                    errors['topology'] = '；'.join('%s %s'%pair for pair in
+                        list({**info['failed'],**info['issues']}.items())[:6])
+            except Exception as exc:
+                errors['topology'] = str(exc) if isinstance(exc,ValueError) else problem(exc)
+                if isinstance(exc,FetchError) and '认证' in str(exc):
+                    self.retry_after = ts+900
+                hosts = self.router.fallback()
+                s['topology'] = dict(total=len(self.router.names),matched=0,moves=[])
+        self.host_metrics(s, threads, hosts, checks)
         if c['skew_interval'] and ts >= self.skew_due and 'active' in s['sources']:
             rows = get('skew')
             self.skew_error = errors.get('skew', '')
@@ -317,7 +338,7 @@ class Collector:
         s.update(skew=self.skew, skew_at=self.skew_at)
         return finish(s, c)
 
-    def host_metrics(self, s, threads):
+    def host_metrics(self, s, threads, hosts=None, checks=None):
         sessions = defaultdict(list)
         for a in s['active']:
             if a['qid'] not in ('', '0'):
@@ -344,7 +365,8 @@ class Collector:
                 continue
             mapped[key] = (g, t['tid'])
         old, self.prev_tasks = self.prev_tasks, {}
-        hosts = self.c.get('hosts', {})
+        if hosts is None:
+            hosts = self.c.get('hosts', {})
         covered = set()
         s['hosts'] = []
         if hosts:
@@ -353,13 +375,15 @@ class Collector:
             if configured and unmapped:
                 s['errors']['inventory'] = '清单未覆盖 %d 个活跃节点，请核对主备映射。%s' % (
                     len(unmapped), ', '.join(unmapped[:10]))
-            jobs = agentless.collect(hosts, mapped, self.c['ssh_workers'], self.c['ssh_timeout'], remote, self.c['local_host'], self.c.get('ssh_known_hosts_file',''))
+            jobs = agentless.collect(hosts, mapped, self.c['ssh_workers'], self.c['ssh_timeout'], remote, self.c['local_host'], self.c.get('ssh_known_hosts_file',''),checks)
             for alias, data, error in jobs:
                 s['hosts'].append(agentless.status(alias, data, error, self.c['local_host']))
                 if error:
                     s['errors'][('local/' if alias == self.c['local_host'] else 'ssh/')+alias] = error
                 if data is None:
                     continue
+                if checks and any(n in checks and not pid for n,pid in data['instances'].items()):
+                    self.router.due = 0
                 s['disks'].extend(dict(d, alias=alias) for d in data['disks'])
                 for node, tid, start, stamp, cpu, read, write in data['tasks']:
                     if (node,tid) not in mapped or node not in hosts[alias]['instances']:
@@ -367,7 +391,7 @@ class Collector:
                     covered.add((node, tid))
                     g, db_tid = mapped[node, tid]
                     key = (alias, data['host'], node, data['instances'][node], tid,
-                           db_tid, start, identity(g))
+                           db_tid, start, identity(g), tuple((checks or {}).get(node, ())))
                     self.prev_tasks[key] = stamp, cpu, read, write
                     if key not in old:
                         continue

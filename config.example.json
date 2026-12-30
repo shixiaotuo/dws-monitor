@@ -5,7 +5,12 @@
   "user": "dws_monitor",
   "gsql": "gsql",
   "password_file": "",
+  "web_host": "127.0.0.1",
   "web_port": 8787,
+  "web_cert": "",
+  "web_key": "",
+  "web_allow_http": false,
+  "web_allow": [],
   "interval": 30,
   "timeout": 8,
   "limit": 1000,
@@ -24,5 +29,6 @@
   "expected_hosts": 0,
   "ssh_workers": 6,
   "ssh_timeout": 10,
+  "dn_refresh_seconds": 300,
   "sql_text": "masked"
 }

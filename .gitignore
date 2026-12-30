@@ -5,6 +5,9 @@ var/
 web.password
 config.json
 hosts.json
+hosts.*.json
+hosts.bak
+!deploy/hosts.example.json
 *.sqlite3*
 *.env
 .work/
@@ -13,3 +16,6 @@ hosts.json
 *.pem
 *.key
 *known_hosts*
+*.crt
+*.p12
+*.pfx

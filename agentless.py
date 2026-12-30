@@ -40,8 +40,9 @@ def validate(hosts):
         dirs, nodes = host['disk_paths'], host['instances']
         if not isinstance(dirs, list) or not all(_path(p) for p in dirs):
             raise ValueError('磁盘路径应为 Linux 绝对路径')
-        if not isinstance(nodes, dict) or (not nodes and not dirs):
-            raise ValueError('请至少提供一个实例或磁盘路径')
+        if not isinstance(nodes, dict):
+            raise ValueError('instances 应为对象')
+        # 主备切换可能迁出某台机器的最后一个 DN。保留其 SSH 地址以便回切。
         for node, path in nodes.items():
             if not NODE.fullmatch(node) or node in known:
                 raise ValueError('实例名称不合法或跨主机重复')
@@ -50,6 +51,8 @@ def validate(hosts):
             known.add(node)
         if len(set(nodes.values())) != len(nodes):
             raise ValueError('同一主机不同实例不能共用 PID 文件')
+    if not any(spec['instances'] or spec['disk_paths'] for spec in hosts.values()):
+        raise ValueError('清单至少需要一个实例或磁盘路径')
     return hosts
 
 
@@ -105,6 +108,13 @@ def _validate_response(data, spec, request):
         if d['host'] != data['host'] or ('error' in d and not d['error']):
             raise ValueError()
         if 'error' not in d and not (0 <= d['pct'] <= 100 and 0 <= d['free'] <= d['total']):
+            raise ValueError()
+    reasons=data.get('reasons',{})
+    if not isinstance(reasons,dict) or any(n not in spec['instances'] or code not in REASONS
+                                          for n,code in reasons.items()):
+        raise ValueError()
+    for n,expected in spec.get('checks',{}).items():
+        if data['instances'][n] not in (None,expected[0]):
             raise ValueError()
     wanted = {(n,t) for n, tids in request.items() for t in tids}
     for node, tid, start, stamp, cpu, read, write in data['tasks']:
@@ -234,7 +244,13 @@ def decode_sample(output, spec, request):
         raise RemoteError('返回格式异常，请检查标准输出与 Python 环境') from None
 
 
-def collect(hosts, mapped, workers, timeout, runner=remote, local_host='', known_hosts=''):
+REASONS = {'PID_FILE':'PID 文件不可用','PID_INVALID':'PID 内容无效',
+           'PID_DUPLICATE':'同机 PID 重复','PID_CHANGED':'与视图 PID 不符',
+           'DN_IDENTITY':'DN 进程、目录或启动时间不符','TASK_PATH':'进程任务目录不可见',
+           'DENIED':'文件或进程访问被拒绝'}
+
+
+def collect(hosts, mapped, workers, timeout, runner=remote, local_host='', known_hosts='', checks=None):
     if known_hosts:
         runner = partial(runner,known_hosts=known_hosts)
     requests = defaultdict(list)
@@ -245,6 +261,8 @@ def collect(hosts, mapped, workers, timeout, runner=remote, local_host='', known
         for alias, spec in hosts.items():
             req = {node:requests[node] for node in spec['instances'] if node in requests}
             target = local if alias == local_host else runner
+            if checks:
+                spec = dict(spec,checks={n:checks[n] for n in spec['instances'] if n in checks})
             jobs[alias] = pool.submit(target,alias,spec,req,timeout)
         for alias, job in jobs.items():
             try:
@@ -258,7 +276,8 @@ def collect(hosts, mapped, workers, timeout, runner=remote, local_host='', known
             issues = []
             failed = [node for node,pid in data['instances'].items() if not pid]
             if failed:
-                issues.append('PID 文件或进程不可用 '+', '.join(failed))
+                issues.extend(node+' '+REASONS.get(data.get('reasons',{}).get(node),
+                                                      'PID 文件或进程不可用') for node in failed)
             if data['denied']:
                 issues.append('%d 个线程权限不足'%data['denied'])
             if data['missing']:

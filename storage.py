@@ -177,6 +177,13 @@ class Store:
             table('末次无代理主机采集',['清单名称','采集方式','实际主机','可读实例','已读线程','磁盘路径','状态'],
                   [[h['alias'],h.get('transport','SSH'),h['host'],h['instances'],h['tasks'],h['disks'],h['error'] or '正常']
                    for h in latest['hosts']])
+        topo=latest.get('topology')
+        if topo:
+            parts.append('<p>末次 DN 归属匹配 %d / %d，调整 %d 个。</p>' %
+                         (topo['matched'],topo['total'],len(topo['moves'])))
+            if topo['moves']:
+                table('DN 归属调整',['实例','清单主机','实际主机','实际目录'],
+                      [[m['node'],m['old'],m['new'],m['directory']] for m in topo['moves']])
         table('磁盘峰值时刻',['主机','路径','使用率 %','剩余 GiB'],
               [[r['host'],r['path'],r.get('pct'),round(r['free']/2**30,1) if 'free'in r else None]
                for r in points.get('disk',latest)['disks']])

@@ -92,7 +92,10 @@ function display(hist){
  case 6:note=(s.skew_at?'扫描时间　'+fmt(s.skew_at):c.skew_interval?'尚无扫描结果':'未开启全库扫描，评估开销后配置 skew_interval')+'。倾斜率 = (最大值 − 最小值) / 平均值。';
  body=grid(s.skew,[['倾斜率',r=>badge(num(r.ratio),r.alert)],['模式','schema'],['表','table'],['大小 GiB',r=>num(r.bytes/2**30)],['最大 / 平均',r=>num(r.max_ratio)]]);break;
  case 7:note=(s.mode==='demo'?'模拟主机数据，未发起 SSH 连接':(data.agentless?'按清单无代理采集，点击主机行查看各实例 PID':'未启用集群主机采集'))+'。告警阈值 '+c.disk_pct+'%。';
- body=(s.hosts?.length?'<h3>无代理主机状态 · '+s.hosts.filter(h=>!h.error).length+' / '+s.hosts.length+' 正常</h3>'+grid(s.hosts,[['清单名称','alias'],['采集方式',r=>esc(r.transport||'SSH')],['实际主机','host'],['可读实例','instances'],['已读线程','tasks'],['可读路径','disks'],['状态',r=>badge(r.error||'正常',!!r.error)]])+'<h3>磁盘用量</h3>':'')+grid(s.disks,[['主机','host'],['挂载路径','path'],['使用率',r=>badge(r.error||r.pct+'%',r.alert||r.error)],['剩余 GiB',r=>r.free==null?'—':num(r.free/2**30)],['容量 GiB',r=>r.total?num(r.total/2**30):'—']]);break;
+ const topo=s.topology;
+ const changes=topo?.moves||[];
+ if(topo)note+=' DN 归属匹配 '+topo.matched+' / '+topo.total+'，本轮按实际进程调整 '+changes.length+' 个。';
+ body=(s.hosts?.length?'<h3>无代理主机状态 · '+s.hosts.filter(h=>!h.error).length+' / '+s.hosts.length+' 正常</h3>'+grid(s.hosts,[['清单名称','alias'],['采集方式',r=>esc(r.transport||'SSH')],['实际主机','host'],['可读实例','instances'],['已读线程','tasks'],['可读路径','disks'],['状态',r=>badge(r.error||'正常',!!r.error)]])+(changes.length?'<h3>DN 归属调整 · 仅本轮映射</h3>'+grid(changes,[['实例','node'],['原清单主机','old'],['实际主机','new'],['实际数据目录','directory']]):'')+'<h3>磁盘用量</h3>':'')+grid(s.disks,[['主机','host'],['挂载路径','path'],['使用率',r=>badge(r.error||r.pct+'%',r.alert||r.error)],['剩余 GiB',r=>r.free==null?'—':num(r.free/2**30)],['容量 GiB',r=>r.total?num(r.total/2**30):'—']]);break;
  case 8:note='每行是一次活跃采样，保留 '+c.keep_days+' 天。短语句可能未被采到。';
  body=grid(hist.rows,[['采样时间',r=>`<button data-ts="${r.ts}">${fmt(r.ts)}</button>`],node,pid,['用户','username'],['秒','seconds'],qid,sql])+
  `<div class="row paging"><button id="prev" ${off?'':'disabled'}>上一页</button>第 ${1+off/100} 页<button id="next" ${hist.more?'':'disabled'}>下一页</button></div>`;break;

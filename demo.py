@@ -51,4 +51,6 @@ def demo(c, ts=None):
         s['skew'].append(dict(schema='dwd',table=name,bytes=gb*1024**3,ratio=ratio,max_ratio=1+ratio*.72))
     for key in ('active','cpu','io','locks','skew'):
         s['sources'][key]=len(s[key])
+    s['topology']=dict(total=12,matched=12,moves=[dict(node='dn_6005',old='dws-01',
+                            new='dws-02',previous='/data1/master1',directory='/data1/slave1')])
     return finish(s,c)
